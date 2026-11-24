@@ -7,12 +7,16 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import Entity
 
 from .const import COORDINATOR, DOMAIN
+from .shared_entity import XiaomiSharedEntity, async_setup_shared_entities
 
 _LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(hass: HomeAssistant, config_entry, async_add_entities):
     """Set up Xiaomi locate buttons."""
+    async_setup_shared_entities(
+        hass, config_entry, async_add_entities, XiaomiSharedLocateButton
+    )
     coordinator = hass.data[DOMAIN][config_entry.entry_id][COORDINATOR]
     entities = []
     for imei, info in (coordinator.data or {}).items():
@@ -174,3 +178,18 @@ class XiaomiNoiseButton(ButtonEntity, Entity):
         await self.coordinator._send_command(
             {"service": "noise", "data": {"imei": self._imei}}
         )
+
+
+class XiaomiSharedLocateButton(XiaomiSharedEntity, ButtonEntity):
+    """Locate a shared member without going through IMEI services."""
+
+    _shared_entity_type = "locate"
+    _shared_domain = "button"
+    _attr_translation_key = "shared_locate"
+    _attr_icon = "mdi:account-search"
+
+    def __init__(self, coordinator, member_id):
+        super().__init__(coordinator, member_id, "locate")
+
+    async def async_press(self):
+        await self.coordinator.async_locate(self.member_id)

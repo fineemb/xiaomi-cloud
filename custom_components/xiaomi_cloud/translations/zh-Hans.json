@@ -9,11 +9,17 @@
             },
             "noise": {
                 "name": "响铃"
+            },
+            "shared_locate": {
+                "name": "定位共享成员"
             }
         },
         "device_tracker": {
             "location": {
                 "name": "位置"
+            },
+            "shared_location": {
+                "name": "共享位置"
             }
         },
         "text": {

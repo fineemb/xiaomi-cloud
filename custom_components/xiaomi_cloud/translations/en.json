@@ -9,11 +9,17 @@
             },
             "noise": {
                 "name": "Play sound"
+            },
+            "shared_locate": {
+                "name": "Locate shared member"
             }
         },
         "device_tracker": {
             "location": {
                 "name": "Location"
+            },
+            "shared_location": {
+                "name": "Shared location"
             }
         },
         "text": {

@@ -62,6 +62,7 @@ class XiaomiCloudDataUpdateCoordinator(DataUpdateCoordinator):
         self._credential_update_callback = credential_update_callback
         self._cookies_str = cookies
         self._csrf_token = secrets.token_hex(12)
+        self._credential_lock = asyncio.Lock()
         self.entry_id = entry_id
         self.lost_content = {}
         self.lost_phone = lost_phone
@@ -91,6 +92,14 @@ class XiaomiCloudDataUpdateCoordinator(DataUpdateCoordinator):
 
     async def _async_refresh_credentials(self):
         """Refresh Find Device credentials with the stored account password."""
+        token = self._Service_Token
+        async with self._credential_lock:
+            if token != self._Service_Token:
+                return True
+            return await self._async_refresh_credentials_locked()
+
+    async def _async_refresh_credentials_locked(self):
+        """Refresh credentials while holding the account lock."""
         if not self._username or not self._password:
             _LOGGER.warning(
                 "Cannot refresh Xiaomi credentials: no account password stored"
@@ -398,6 +407,8 @@ class XiaomiCloudDataUpdateCoordinator(DataUpdateCoordinator):
         locations = await self._get_device_location(session)
         if locations:
             return locations
+        if not self._device_info:
+            return {}
         if self.data:
             _LOGGER.warning("No location data this cycle; keeping previous data")
             return self.data

@@ -495,3 +495,168 @@ def entity_data(
         "share_location": device.get("shareLocation", False),
         "support_sms": device.get("supportSms", False),
     }
+
+
+class SharedMemberError(ValueError):
+    """A shared-member response failed its business or structural contract."""
+
+    def __init__(self, message: str, code=None):
+        super().__init__(message)
+        self.code = code
+
+
+def shared_list_params(token, timestamp: int) -> dict[str, Any]:
+    """Build a shared-member page request (the initial token is zero)."""
+    return {"ts": timestamp, "token": token}
+
+
+def shared_status_params(member_id: str, sync_mode: int, timestamp: int):
+    """Build a member request without introducing an IMEI or FID."""
+    return {"ts": timestamp, "targetUserId": member_id, "syncMode": sync_mode}
+
+
+def shared_response(response: Any, *, listing: bool = False) -> dict:
+    """Unwrap Xiaomi's business envelope, accepting only expected bare data."""
+    if not isinstance(response, dict):
+        raise SharedMemberError("Invalid shared-member response")
+    if "code" in response:
+        if type(response["code"]) is not int or response["code"] != 0:
+            raise SharedMemberError("Shared-member request rejected", response["code"])
+        data = response.get("data")
+    else:
+        data = response
+    if not isinstance(data, dict):
+        raise SharedMemberError("Missing shared-member data")
+    if listing:
+        if not isinstance(data.get("userList"), list) or not isinstance(
+            data.get("hasMore"), bool
+        ):
+            raise SharedMemberError("Invalid shared-member page")
+        if data["hasMore"] and not isinstance(data.get("nextToken"), (str, int)):
+            raise SharedMemberError("Missing shared-member cursor")
+        for member in data["userList"]:
+            _validate_shared_member(member)
+    else:
+        _validate_shared_member(data)
+    return data
+
+
+def _validate_shared_member(member):
+    """Missing permissions must not turn a malformed response into withdrawal."""
+    shared_member_id(member)
+    permission = member.get("sharePermission")
+    if not isinstance(permission, dict) or not isinstance(
+        permission.get("statusFromOther"), str
+    ):
+        raise SharedMemberError("Missing shared-member permission")
+    if "locationList" in member and not isinstance(member["locationList"], list):
+        raise SharedMemberError("Invalid shared-member locations")
+
+
+def shared_member_id(member: Any) -> str:
+    """Require the stable identity in userInfo, never nickname or account ID."""
+    info = member.get("userInfo") if isinstance(member, dict) else None
+    identity = info.get("userId") if isinstance(info, dict) else None
+    if (
+        isinstance(identity, bool)
+        or not isinstance(identity, (str, int))
+        or not str(identity)
+    ):
+        raise SharedMemberError("Missing shared-member identity")
+    return str(identity)
+
+
+def shared_entity_data(member: dict, coordinate_type: str) -> dict[str, Any]:
+    """Normalize shared data with explicit permissions and declared coordinates."""
+    permission = member.get("sharePermission")
+    if not isinstance(permission, dict):
+        permission = {}
+    status = permission.get("statusFromOther")
+    result = {
+        "member_id": shared_member_id(member),
+        "name": member["userInfo"].get("nickname") or "Xiaomi shared member",
+        "authorized": status == "on",
+        "revoked": status == "off",
+        "available": status == "on",
+    }
+    if status != "on":
+        return result
+    candidates = []
+    locations = member.get("locationList")
+    if not isinstance(locations, list):
+        locations = []
+    for item in locations:
+        if not isinstance(item, dict):
+            continue
+        transformed = item.get("gpsInfoTransformed")
+        if not isinstance(transformed, list):
+            continue
+        for location in transformed:
+            if not isinstance(location, dict):
+                continue
+            lat, lon = location.get("latitude"), location.get("longitude")
+            if (
+                isinstance(lat, bool)
+                or isinstance(lon, bool)
+                or not isinstance(lat, (int, float))
+                or not isinstance(lon, (int, float))
+                or not math.isfinite(lat)
+                or not math.isfinite(lon)
+                or not -90 <= lat <= 90
+                or not -180 <= lon <= 180
+            ):
+                continue
+            candidates.append((location, item.get("clientUpdateTime")))
+    # Xiaomi calls its WGS84 representation "original" and GCJ02 "google".
+    preferred = (
+        ("original", "wgs84", "google", "gcj02", "autonavi")
+        if coordinate_type == "original"
+        else (coordinate_type,)
+    )
+    selected = next(
+        (
+            (loc, stamp)
+            for kind in preferred
+            for loc, stamp in candidates
+            if loc.get("coordinateType") == kind
+        ),
+        None,
+    )
+    if selected is None:
+        return result
+    location, timestamp = selected
+    latitude, longitude = location["latitude"], location["longitude"]
+    reported = location["coordinateType"]
+    if coordinate_type == "original":
+        if reported in ("google", "gcj02", "autonavi"):
+            longitude, latitude = gcj02_to_wgs84(longitude, latitude)
+        reported = "wgs84"
+    accuracy = location.get("accuracy")
+    if (
+        isinstance(accuracy, bool)
+        or not isinstance(accuracy, (int, float))
+        or not math.isfinite(accuracy)
+        or accuracy < 0
+    ):
+        accuracy = None
+    result.update(
+        device_lat=latitude,
+        device_lon=longitude,
+        coordinate_type=reported,
+        device_accuracy=accuracy,
+        address=location.get("address"),
+    )
+    if (
+        isinstance(timestamp, (int, float))
+        and not isinstance(timestamp, bool)
+        and math.isfinite(timestamp)
+        and timestamp >= 0
+    ):
+        result["updated_at"] = timestamp
+        try:
+            result["device_location_update_time"] = time.strftime(
+                "%Y-%m-%d %H:%M:%S", time.localtime(timestamp / 1000)
+            )
+        except (OverflowError, OSError, ValueError):
+            pass
+    return result

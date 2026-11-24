@@ -4,6 +4,7 @@ Component to integrate with xiaomi cloud.
 For more details about this component, please refer to
 https://github.com/fineemb/xiaomi-cloud
 """
+
 import logging
 
 from homeassistant.components.button import DOMAIN as BUTTON_DOMAIN
@@ -16,15 +17,17 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 
 from .const import (
-    CONF_LOST_NOTIFY,
-    CONF_LOST_PHONE,
     CONF_COORDINATE_TYPE,
     CONF_COORDINATE_TYPE_ORIGINAL,
+    CONF_LOST_NOTIFY,
+    CONF_LOST_PHONE,
     COORDINATOR,
     DOMAIN,
+    SHARED_COORDINATOR,
     UNDO_UPDATE_LISTENER,
 )
 from .data_update_coordinator import XiaomiCloudDataUpdateCoordinator
+from .shared_coordinator import XiaomiSharedMemberCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -79,13 +82,22 @@ async def async_setup_entry(hass, config_entry) -> bool:
     )
     await coordinator.async_refresh()
 
-    if not coordinator.last_update_success:
+    shared_coordinator = XiaomiSharedMemberCoordinator(hass, coordinator)
+    await shared_coordinator.async_refresh()
+
+    if (
+        not coordinator.last_update_success
+        and not shared_coordinator.last_update_success
+    ):
+        await coordinator.async_shutdown()
+        await shared_coordinator.async_shutdown()
         raise ConfigEntryNotReady
 
     undo_listener = config_entry.add_update_listener(update_listener)
 
     hass.data[DOMAIN][config_entry.entry_id] = {
         COORDINATOR: coordinator,
+        SHARED_COORDINATOR: shared_coordinator,
         UNDO_UPDATE_LISTENER: undo_listener,
     }
     await hass.config_entries.async_forward_entry_setups(
@@ -112,9 +124,7 @@ async def async_setup_entry(hass, config_entry) -> bool:
                     break
 
             if target_coordinator is None:
-                _LOGGER.error(
-                    "No coordinator found for device with IMEI: %s", imei
-                )
+                _LOGGER.error("No coordinator found for device with IMEI: %s", imei)
                 return
 
             if service == "noise":
@@ -165,9 +175,7 @@ async def async_unload_entry(hass, config_entry):
         and unload_ok
     )
     unload_ok = (
-        await hass.config_entries.async_forward_entry_unload(
-            config_entry, TEXT_DOMAIN
-        )
+        await hass.config_entries.async_forward_entry_unload(config_entry, TEXT_DOMAIN)
         and unload_ok
     )
     unload_ok = (
@@ -177,15 +185,15 @@ async def async_unload_entry(hass, config_entry):
         and unload_ok
     )
     unload_ok = (
-        await hass.config_entries.async_forward_entry_unload(
-            config_entry, TODO_DOMAIN
-        )
+        await hass.config_entries.async_forward_entry_unload(config_entry, TODO_DOMAIN)
         and unload_ok
     )
 
-    hass.data[DOMAIN][config_entry.entry_id][UNDO_UPDATE_LISTENER]()
-
     if unload_ok:
+        entry_data = hass.data[DOMAIN][config_entry.entry_id]
+        entry_data[UNDO_UPDATE_LISTENER]()
+        await entry_data[SHARED_COORDINATOR].async_shutdown()
+        await entry_data[COORDINATOR].async_shutdown()
         hass.data[DOMAIN].pop(config_entry.entry_id)
 
         remaining_entries = [

@@ -1,4 +1,5 @@
 """Support for the Xiaomi device tracking."""
+
 import logging
 
 try:
@@ -11,12 +12,16 @@ from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import COORDINATOR, DOMAIN
+from .shared_entity import XiaomiSharedEntity, async_setup_shared_entities
 
 _LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(hass: HomeAssistant, config_entry, async_add_entities):
     """Set up Xiaomi device tracker entities."""
+    async_setup_shared_entities(
+        hass, config_entry, async_add_entities, XiaomiSharedTracker
+    )
     coordinator = hass.data[DOMAIN][config_entry.entry_id][COORDINATOR]
     devices = []
     for imei, info in (coordinator.data or {}).items():
@@ -108,3 +113,50 @@ class XiaomiDeviceEntity(TrackerEntity, RestoreEntity, Entity):
     def source_type(self):
         """Return the source type, eg gps or router, of the device."""
         return SourceType.GPS
+
+
+class XiaomiSharedTracker(XiaomiSharedEntity, TrackerEntity):
+    """A location shared by a member, with no restored private coordinates."""
+
+    _shared_entity_type = "location"
+    _shared_domain = "device_tracker"
+    # 位置是成员设备的主要实体，直接使用设备名称（含用户改名）。
+    _attr_name = None
+    _attr_translation_key = None
+    _attr_icon = "mdi:account-marker"
+
+    def __init__(self, coordinator, member_id):
+        super().__init__(coordinator, member_id, "location")
+
+    @property
+    def available(self):
+        return (
+            super().available
+            and self.latitude is not None
+            and self.longitude is not None
+        )
+
+    @property
+    def latitude(self):
+        return self._member().get("device_lat")
+
+    @property
+    def longitude(self):
+        return self._member().get("device_lon")
+
+    @property
+    def location_accuracy(self):
+        return self._member().get("device_accuracy")
+
+    @property
+    def source_type(self):
+        return SourceType.GPS
+
+    @property
+    def extra_state_attributes(self):
+        data = self._member()
+        return {
+            "last_update": data.get("device_location_update_time"),
+            "coordinate_type": data.get("coordinate_type"),
+            "member_id": self.member_id,
+        }
