@@ -58,14 +58,20 @@ class XiaomiSharedMemberCoordinator(DataUpdateCoordinator):
                 payload = None
         # Do not retry active commands, including ambiguous failures.
         code = payload.get("code") if isinstance(payload, dict) else None
-        if (
-            retry_auth
-            and (status in (401, 403) or code in (401, 403))
-            and await self.account._async_refresh_credentials()
-        ):
-            return await self._request(path, params, listing=listing, retry_auth=False)
+        if retry_auth and (status in (401, 403) or code in (401, 403)):
+            _LOGGER.warning(
+                "Xiaomi shared-member %s authentication rejected (HTTP %s, code %s); "
+                "refreshing credentials for a passive retry",
+                path,
+                status,
+                code if isinstance(code, int) else None,
+            )
+            if await self.account._async_refresh_credentials():
+                return await self._request(
+                    path, params, listing=listing, retry_auth=False
+                )
         if status != 200:
-            raise SharedMemberError(f"Shared-member HTTP {status}")
+            raise SharedMemberError(f"Shared-member HTTP {status}", status)
         return shared_response(payload, listing=listing)
 
     async def _list_members(self, revoked):
@@ -121,6 +127,9 @@ class XiaomiSharedMemberCoordinator(DataUpdateCoordinator):
             try:
                 members = await self._list_members(revoked)
             except _ERRORS as err:
+                _LOGGER.warning(
+                    "Shared-member list update failed: %s", self._error_reason(err)
+                )
                 # An incomplete list cannot prove removal, but explicit withdrawal
                 # on an earlier page still requires clearing that member's data.
                 if revoked:
@@ -144,6 +153,10 @@ class XiaomiSharedMemberCoordinator(DataUpdateCoordinator):
                     try:
                         info = await self._status(member_id)
                     except _ERRORS as err:
+                        _LOGGER.warning(
+                            "Shared-member passive status failed: %s",
+                            self._error_reason(err),
+                        )
                         if isinstance(err, SharedMemberError) and err.code == 86042:
                             info = self._cleared(member_id, info["name"])
                         else:
@@ -156,25 +169,54 @@ class XiaomiSharedMemberCoordinator(DataUpdateCoordinator):
                 data[member_id] = info
             return data
 
+    @staticmethod
+    def _error_reason(err):
+        """Report controlled contract errors without cookies or location payloads."""
+        if isinstance(err, SharedMemberError):
+            reason = str(err)
+            if isinstance(err.code, int):
+                reason += f" (code={err.code})"
+            return reason
+        if isinstance(err, TimeoutError):
+            return "request timed out"
+        return type(err).__name__
+
     async def async_locate(self, member_id):
-        """Send exactly one active request, followed only by passive refresh."""
+        """Validate the session passively; send at most one active request."""
+        failure = None
+        stage = "passive preflight"
         async with self._lock:
             current = (self.data or {}).get(member_id, {})
-            if (
-                not self.last_update_success
-                or not current.get("authorized")
-                or not current.get("available")
-            ):
+            if not current.get("authorized"):
                 raise HomeAssistantError("Shared member is unavailable")
             try:
+                # 先被动验证会话并刷新过期凭据，避免重发主动定位指令。
+                current = await self._status(member_id)
+                if not current.get("authorized"):
+                    self.data = {**(self.data or {}), member_id: current}
+                    self.async_update_listeners()
+                    raise HomeAssistantError(
+                        "Shared member has not enabled location sharing"
+                    )
+                stage = "active locate"
                 info = await self._status(member_id, 2)
             except _ERRORS as err:
+                failure = err
+                _LOGGER.warning(
+                    "Shared-member %s failed: %s", stage, self._error_reason(err)
+                )
                 info = (
                     self._cleared(member_id, current.get("name"))
                     if isinstance(err, SharedMemberError) and err.code == 86042
                     else {**current, "available": False}
                 )
-                self.async_set_updated_data({**self.data, member_id: info})
-                raise HomeAssistantError("Failed to locate shared member") from err
-            self.async_set_updated_data({**self.data, member_id: info})
-        await self.async_request_refresh()
+            # 单成员结果不改变整个名单的健康状态，避免误恢复其他成员。
+            self.data = {**(self.data or {}), member_id: info}
+            self.async_update_listeners()
+        # 即使主动请求失败或超时，也立即被动刷新，恢复状态但绝不重发模式 2。
+        # 直接刷新，避免按钮连按时被去抖器延后到下一轮定时更新。
+        await self.async_refresh()
+        if failure is not None:
+            raise HomeAssistantError(
+                f"Shared-member {stage} failed: {self._error_reason(failure)}"
+            ) from failure
