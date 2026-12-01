@@ -43,9 +43,13 @@ lost:
       example: true
       
 clipboard:
-  description: 云剪贴板
+  description: 云剪贴板；单账号自动选择，多账号请指定 IMEI 或使用对应账号的 text 实体。
   fields:
     text:
       description: 输入需要发送到设备剪贴板的文字
       required: true
       example: '云剪贴板'
+    imei:
+      description: 可选；使用该设备所属账号发送，多个账号时必须指定。
+      required: false
+      example: 'example-imei'

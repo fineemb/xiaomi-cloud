@@ -1,14 +1,10 @@
 """Config flow for Xiaomi Cloud."""
 
-from collections import OrderedDict
 import logging
-import secrets
-import time
-import traceback
+from collections import OrderedDict
 
 import aiohttp
 import voluptuous as vol
-
 from homeassistant import config_entries
 from homeassistant.const import (
     CONF_PASSWORD,
@@ -18,34 +14,26 @@ from homeassistant.const import (
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
-from .api import (
-    browser_cookie_header,
+from .api.auth import (
+    CredentialManager,
     browser_find_device_credentials,
-    check_find_access,
-    check_todo_access,
     config_entry_data,
+    parse_cookie_header,
 )
+from .api.client import XiaomiCloudClient
+from .api.exceptions import XiaomiCloudError
+from .api.models import Credentials
 from .const import (
-    CONF_LOST_NOTIFY,
-    CONF_LOST_PHONE,
     CONF_COORDINATE_TYPE,
     CONF_COORDINATE_TYPE_BAIDU,
     CONF_COORDINATE_TYPE_GOOGLE,
     CONF_COORDINATE_TYPE_ORIGINAL,
+    CONF_LOST_NOTIFY,
+    CONF_LOST_PHONE,
     DOMAIN,
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-
-def _parse_cookie_header(cookie_header: str) -> dict[str, str]:
-    """Parse a Cookie header into a key/value map."""
-    cookies = {}
-    for part in cookie_header.split(";"):
-        if "=" in part:
-            key, _, value = part.strip().partition("=")
-            cookies[key.strip()] = value.strip()
-    return cookies
 
 
 class XiaomiCloudlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
@@ -93,6 +81,7 @@ class XiaomiCloudlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             self.hass,
             auto_cleanup=False,
             cookie_jar=aiohttp.CookieJar(unsafe=True),
+            timeout=aiohttp.ClientTimeout(total=15),
         )
         try:
             credentials = await browser_find_device_credentials(
@@ -104,7 +93,9 @@ class XiaomiCloudlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                 return self._show_config_form(user_input)
             service_token, user_id, cookie_header = credentials
 
-            if not await self._get_device_info(session, service_token, user_id):
+            if not await self._validate_credentials(
+                session, service_token, user_id, cookie_header
+            ):
                 _LOGGER.warning("get_device info Failed")
                 self._errors["base"] = "get_device_failed"
                 return self._show_config_form(user_input)
@@ -115,12 +106,18 @@ class XiaomiCloudlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                     username, password, service_token, user_id, cookie_header
                 ),
             )
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Login error: %s", err)
+        except (
+            aiohttp.ClientError,
+            TimeoutError,
+            XiaomiCloudError,
+            ValueError,
+            KeyError,
+        ) as err:
+            _LOGGER.warning("Xiaomi login failed (%s)", type(err).__name__)
             self._errors["base"] = "login_url_failed"
             return self._show_config_form(user_input)
         finally:
-            session.detach()
+            await session.close()
 
     async def async_step_manual(self, user_input=None):
         """Handle manual serviceToken / userId input."""
@@ -133,7 +130,7 @@ class XiaomiCloudlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         user_id = str(user_input.get("userId", "")).strip()
 
         if cookie_header:
-            extracted = _parse_cookie_header(cookie_header)
+            extracted = parse_cookie_header(cookie_header)
             service_token = extracted.get("serviceToken") or service_token
             user_id = extracted.get("userId") or user_id
 
@@ -144,27 +141,18 @@ class XiaomiCloudlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         if not cookie_header:
             cookie_header = f"userId={user_id};serviceToken={service_token}"
 
-        session = async_create_clientsession(self.hass)
+        session = async_create_clientsession(
+            self.hass, auto_cleanup=False, timeout=aiohttp.ClientTimeout(total=15)
+        )
         try:
-            device_info = await self._get_device_info(
-                session, service_token, user_id
-            )
-            todo_ok = await check_todo_access(
-                session,
-                browser_cookie_header(
-                    cookie_header, service_token, user_id, secrets.token_hex(12)
-                ),
+            device_info = await self._validate_credentials(
+                session, service_token, user_id, cookie_header
             )
         finally:
-            session.detach()
+            await session.close()
 
         if not device_info:
             _LOGGER.warning("Manual Xiaomi credentials are invalid")
-            self._errors["base"] = "manual_cookie_invalid"
-            return self._show_manual_form()
-
-        if not todo_ok:
-            _LOGGER.warning("Manual cookies cannot access the Xiaomi note API")
             self._errors["base"] = "manual_cookie_invalid"
             return self._show_manual_form()
 
@@ -180,28 +168,16 @@ class XiaomiCloudlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             },
         )
 
-    async def _get_device_info(self, session, service_token, user_id):
-        url = "https://i.mi.com/find/v3/device/status/list"
-        headers = {
-            "Cookie": f"userId={user_id};serviceToken={service_token}",
-            "Accept-Language": "zh-CN",
-            "Referer": "https://i.mi.com/find",
-        }
+    async def _validate_credentials(
+        self, session, service_token, user_id, cookie_header=""
+    ):
+        client = XiaomiCloudClient(
+            session,
+            CredentialManager(Credentials(service_token, user_id, cookie_header)),
+        )
         try:
-            r = await session.get(
-                url,
-                headers=headers,
-                params={"ts": int(time.time() * 1000)},
-            )
-            if r.status != 200:
-                return False
-
-            response = await r.json(content_type=None)
-            if response.get("result") != "ok":
-                return False
-            return response["data"]["deviceList"]
-        except (aiohttp.ClientError, KeyError, ValueError):
-            _LOGGER.warning(traceback.format_exc())
+            return await client.validate_account()
+        except XiaomiCloudError:
             return False
 
     def _show_config_form(self, user_input=None):
@@ -256,9 +232,15 @@ class XiaomiCloudOptionsFlow(config_entries.OptionsFlow):
         if user_input is None:
             return self._show_options_form()
 
+        interval = user_input.get(
+            CONF_SCAN_INTERVAL, self.config_entry.options.get(CONF_SCAN_INTERVAL, 60)
+        )
+        if type(interval) is not int or interval <= 0:
+            return self._show_options_form(errors={"base": "invalid_scan_interval"})
+
         cookies = str(user_input.get("cookies", "")).strip()
         if cookies:
-            parsed = _parse_cookie_header(cookies)
+            parsed = parse_cookie_header(cookies)
             user_id = parsed.get("userId") or self.config_entry.data.get("userId")
             service_token = parsed.get("serviceToken") or self.config_entry.data.get(
                 "serviceToken"
@@ -266,21 +248,22 @@ class XiaomiCloudOptionsFlow(config_entries.OptionsFlow):
             if not user_id or not service_token:
                 return self._show_options_form(errors={"base": "manual_cookie_invalid"})
 
-            session = async_create_clientsession(self.hass)
+            session = async_create_clientsession(
+                self.hass, auto_cleanup=False, timeout=aiohttp.ClientTimeout(total=15)
+            )
             try:
-                find_ok = await check_find_access(session, user_id, service_token)
-                todo_ok = await check_todo_access(
+                client = XiaomiCloudClient(
                     session,
-                    browser_cookie_header(
-                        cookies, service_token, user_id, secrets.token_hex(12)
-                    ),
+                    CredentialManager(Credentials(service_token, user_id, cookies)),
                 )
+                try:
+                    await client.validate_account()
+                except XiaomiCloudError:
+                    return self._show_options_form(
+                        errors={"base": "manual_cookie_invalid"}
+                    )
             finally:
-                session.detach()
-
-            if not find_ok and not todo_ok:
-                _LOGGER.warning("Pasted cookies are invalid (find=%s, todo=%s)", find_ok, todo_ok)
-                return self._show_options_form(errors={"base": "manual_cookie_invalid"})
+                await session.close()
 
             # Persist the session into the entry data so the coordinator
             # picks it up after the reload triggered by the options change.
@@ -293,11 +276,13 @@ class XiaomiCloudOptionsFlow(config_entries.OptionsFlow):
                     "userId": user_id,
                 },
             )
-            _LOGGER.info("Xiaomi Cloud cookies updated (find=%s, todo=%s)", find_ok, todo_ok)
+            _LOGGER.info("Xiaomi Cloud cookies updated")
 
         options_data = {
-            key: value for key, value in user_input.items() if key != "cookies"
+            **self.config_entry.options,
+            **{key: value for key, value in user_input.items() if key != "cookies"},
         }
+        options_data.pop("cookies", None)
         return self.async_create_entry(title="", data=options_data)
 
     def _show_options_form(self, errors=None):
@@ -308,7 +293,7 @@ class XiaomiCloudOptionsFlow(config_entries.OptionsFlow):
                     vol.Optional(
                         CONF_SCAN_INTERVAL,
                         default=self.config_entry.options.get(CONF_SCAN_INTERVAL, 60),
-                    ): int,
+                    ): vol.All(int, vol.Range(min=1)),
                     vol.Optional(
                         CONF_COORDINATE_TYPE,
                         default=self.config_entry.options.get(
