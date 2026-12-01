@@ -4,29 +4,34 @@ import asyncio
 import logging
 
 import aiohttp
-import async_timeout
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import (
-    SharedMemberError,
+from ..api.exceptions import SharedMemberError, XiaomiCloudError
+from ..api.models import SharedState
+from ..api.parsers import (
     shared_entity_data,
     shared_list_params,
     shared_member_id,
-    shared_response,
     shared_status_params,
 )
-from .const import DOMAIN
+from ..const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
-_ERRORS = (aiohttp.ClientError, TimeoutError, ValueError, TypeError, KeyError)
+_ERRORS = (
+    aiohttp.ClientError,
+    TimeoutError,
+    ValueError,
+    TypeError,
+    KeyError,
+    XiaomiCloudError,
+)
 
 
-class XiaomiSharedMemberCoordinator(DataUpdateCoordinator):
+class XiaomiSharedMemberCoordinator(DataUpdateCoordinator[dict[str, SharedState]]):
     """Keep failures and member identity separate from owned devices."""
 
-    def __init__(self, hass, account):
+    def __init__(self, hass, account, *, config_entry=None):
         self.account = account
         self.entry_id = account.entry_id
         self._lock = asyncio.Lock()
@@ -35,44 +40,13 @@ class XiaomiSharedMemberCoordinator(DataUpdateCoordinator):
             _LOGGER,
             name=f"{DOMAIN}_shared",
             update_interval=account.update_interval,
+            config_entry=config_entry,
         )
 
     async def _request(self, path, params, *, listing=False, retry_auth=True):
-        session = async_get_clientsession(self.hass)
-        # Rebuild headers on every attempt: credentials may have just refreshed.
-        async with (
-            async_timeout.timeout(15),
-            session.get(
-                f"https://i.mi.com/find/v2/share/member/{path}",
-                headers={
-                    **self.account._find_headers(),
-                    "Cookie": self.account.cookie_header(),
-                },
-                params=params,
-            ) as response,
-        ):
-            status = response.status
-            if status == 200:
-                payload = await response.json(content_type=None)
-            else:
-                payload = None
-        # Do not retry active commands, including ambiguous failures.
-        code = payload.get("code") if isinstance(payload, dict) else None
-        if retry_auth and (status in (401, 403) or code in (401, 403)):
-            _LOGGER.warning(
-                "Xiaomi shared-member %s authentication rejected (HTTP %s, code %s); "
-                "refreshing credentials for a passive retry",
-                path,
-                status,
-                code if isinstance(code, int) else None,
-            )
-            if await self.account._async_refresh_credentials():
-                return await self._request(
-                    path, params, listing=listing, retry_auth=False
-                )
-        if status != 200:
-            raise SharedMemberError(f"Shared-member HTTP {status}", status)
-        return shared_response(payload, listing=listing)
+        return await self.account.client.shared_request(
+            path, params, listing=listing, retry_auth=retry_auth
+        )
 
     async def _list_members(self, revoked):
         token, seen, members = 0, set(), {}
@@ -82,7 +56,7 @@ class XiaomiSharedMemberCoordinator(DataUpdateCoordinator):
             seen.add(str(token))
             page = await self._request(
                 "status/list",
-                shared_list_params(token, self.account._timestamp()),
+                shared_list_params(token, self.account.client.timestamp()),
                 listing=True,
             )
             for member in page["userList"]:
@@ -114,12 +88,12 @@ class XiaomiSharedMemberCoordinator(DataUpdateCoordinator):
     async def _status(self, member_id, mode=0):
         member = await self._request(
             "status",
-            shared_status_params(member_id, mode, self.account._timestamp()),
+            shared_status_params(member_id, mode, self.account.client.timestamp()),
             retry_auth=mode == 0,
         )
         if shared_member_id(member) != member_id:
             raise SharedMemberError("Shared-member identity mismatch")
-        return shared_entity_data(member, self.account._coordinate_type)
+        return shared_entity_data(member, self.account.coordinate_type)
 
     async def _async_update_data(self):
         async with self._lock:
@@ -148,7 +122,7 @@ class XiaomiSharedMemberCoordinator(DataUpdateCoordinator):
                 if key not in members
             }
             for member_id, member in members.items():
-                info = shared_entity_data(member, self.account._coordinate_type)
+                info = shared_entity_data(member, self.account.coordinate_type)
                 if info["authorized"]:
                     try:
                         info = await self._status(member_id)

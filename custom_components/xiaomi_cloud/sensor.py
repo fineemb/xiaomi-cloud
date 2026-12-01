@@ -1,70 +1,55 @@
-"""Sensor platform for Xiaomi Cloud device attributes."""
+"""Owned-device attribute sensors."""
 
-import logging
+from homeassistant.components.sensor import SensorEntity, SensorEntityDescription
 
-from homeassistant.components.sensor import SensorEntity
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import Entity
+from .entity import XiaomiOwnedEntity, async_setup_owned_entities
 
-from .const import COORDINATOR, DOMAIN
-
-_LOGGER = logging.getLogger(__name__)
-
-# (coordinator data key, translation key, icon)
 SENSORS = (
-    ("address", "address", "mdi:map-marker"),
-    ("charging", "charging", "mdi:battery-charging"),
-    ("status", "device_status", "mdi:cellphone"),
-    ("lost_mode", "lost_mode", "mdi:cellphone-lock"),
-    ("offline_find", "offline_find", "mdi:cellphone-off"),
-    ("wipe", "wipe", "mdi:delete-alert"),
-    ("share_location", "share_location", "mdi:share-variant"),
-    ("support_sms", "support_sms", "mdi:message-text"),
+    SensorEntityDescription(
+        key="address", translation_key="address", icon="mdi:map-marker"
+    ),
+    SensorEntityDescription(
+        key="charging", translation_key="charging", icon="mdi:battery-charging"
+    ),
+    SensorEntityDescription(
+        key="status", translation_key="device_status", icon="mdi:cellphone"
+    ),
+    SensorEntityDescription(
+        key="lost_mode", translation_key="lost_mode", icon="mdi:cellphone-lock"
+    ),
+    SensorEntityDescription(
+        key="offline_find", translation_key="offline_find", icon="mdi:cellphone-off"
+    ),
+    SensorEntityDescription(
+        key="wipe", translation_key="wipe", icon="mdi:delete-alert"
+    ),
+    SensorEntityDescription(
+        key="share_location", translation_key="share_location", icon="mdi:share-variant"
+    ),
+    SensorEntityDescription(
+        key="support_sms", translation_key="support_sms", icon="mdi:message-text"
+    ),
 )
 
 
-async def async_setup_entry(hass: HomeAssistant, config_entry, async_add_entities):
-    """Set up Xiaomi device attribute sensors."""
-    coordinator = hass.data[DOMAIN][config_entry.entry_id][COORDINATOR]
-    entities = []
-    for imei, info in (coordinator.data or {}).items():
-        for data_key, translation_key, icon in SENSORS:
-            entities.append(
-                XiaomiDeviceSensor(
-                    hass,
-                    coordinator,
-                    imei,
-                    info,
-                    data_key,
-                    translation_key,
-                    icon,
-                )
+async def async_setup_entry(hass, config_entry, async_add_entities):
+    async_setup_owned_entities(
+        config_entry,
+        async_add_entities,
+        lambda imei, info: [
+            XiaomiDeviceSensor(
+                config_entry.runtime_data.devices, imei, info, description
             )
-        _LOGGER.debug("sensors for: %s", imei)
-    if entities:
-        async_add_entities(entities, True)
+            for description in SENSORS
+        ],
+    )
 
 
-class XiaomiDeviceSensor(SensorEntity, Entity):
-    """Sensor exposing a single attribute of a tracked device."""
-
-    _attr_has_entity_name = True
-
-    def __init__(
-        self, hass, coordinator, imei, info, data_key, translation_key, icon
-    ) -> None:
-        """Set up a device attribute sensor."""
-        self._hass = hass
-        self._unique_id = f"{imei}_{translation_key}"
-        self._imei = imei
-        self.coordinator = coordinator
-        self._data_key = data_key
-        self._attr_translation_key = translation_key
-        self._attr_icon = icon
-        self._device_name = info.get("model") or "Xiaomi device"
-
-    def _device(self):
-        return self.coordinator.data.get(self._imei, {}) or {}
+class XiaomiDeviceSensor(XiaomiOwnedEntity, SensorEntity):
+    def __init__(self, coordinator, imei, info, description):
+        super().__init__(coordinator, imei, info, description.translation_key)
+        self.entity_description = description
+        self._data_key = description.key
 
     def _format(self, value):
         if self._data_key == "charging":
@@ -78,27 +63,6 @@ class XiaomiDeviceSensor(SensorEntity, Entity):
         if value == "disable":
             return "disabled"
         return value
-
-    @property
-    def available(self):
-        """Return True if the coordinator is healthy."""
-        return self.coordinator.last_update_success
-
-    @property
-    def unique_id(self):
-        """Return the unique ID."""
-        return self._unique_id
-
-    @property
-    def device_info(self):
-        """Return the device info, grouped with the tracker entity."""
-        return {
-            "identifiers": {(DOMAIN, self._imei)},
-            "via_device": (DOMAIN, f"account_{self.coordinator.entry_id}"),
-            "name": self._device_name,
-            "manufacturer": "Xiaomi",
-            "model": self._device_name,
-        }
 
     @property
     def native_value(self):
@@ -121,9 +85,3 @@ class XiaomiDeviceSensor(SensorEntity, Entity):
             "coordinate_type": data.get("coordinate_type"),
             "last_update": data.get("device_location_update_time"),
         }
-
-    async def async_added_to_hass(self):
-        """Subscribe for update from the coordinator."""
-        self.async_on_remove(
-            self.coordinator.async_add_listener(self.async_write_ha_state)
-        )

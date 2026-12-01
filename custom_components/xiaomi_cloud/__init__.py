@@ -1,215 +1,115 @@
-"""
-Component to integrate with xiaomi cloud.
-
-For more details about this component, please refer to
-https://github.com/fineemb/xiaomi-cloud
-"""
+"""Home Assistant lifecycle for Xiaomi Cloud."""
 
 import logging
 
-from homeassistant.components.button import DOMAIN as BUTTON_DOMAIN
-from homeassistant.components.device_tracker import DOMAIN as DEVICE_TRACKER
-from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
-from homeassistant.components.text import DOMAIN as TEXT_DOMAIN
-from homeassistant.components.todo import DOMAIN as TODO_DOMAIN
-from homeassistant.const import CONF_PASSWORD, CONF_SCAN_INTERVAL, CONF_USERNAME
-from homeassistant.core import HomeAssistant
+from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, Platform
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .const import (
-    CONF_COORDINATE_TYPE,
-    CONF_COORDINATE_TYPE_ORIGINAL,
-    CONF_LOST_NOTIFY,
-    CONF_LOST_PHONE,
-    COORDINATOR,
-    DOMAIN,
-    SHARED_COORDINATOR,
-    UNDO_UPDATE_LISTENER,
-)
-from .data_update_coordinator import XiaomiCloudDataUpdateCoordinator
-from .shared_coordinator import XiaomiSharedMemberCoordinator
+from .api.auth import CredentialManager
+from .api.client import XiaomiCloudClient
+from .api.models import Credentials
+from .const import DOMAIN
+from .coordinators.devices import XiaomiCloudDataUpdateCoordinator
+from .coordinators.shared import XiaomiSharedMemberCoordinator
+from .coordinators.todos import XiaomiTodoCoordinator
+from .runtime import RuntimeOptions, XiaomiConfigEntry, XiaomiRuntimeData
+from .services import async_register_services, async_remove_services
 
 _LOGGER = logging.getLogger(__name__)
+PLATFORMS = [
+    Platform.DEVICE_TRACKER,
+    Platform.BUTTON,
+    Platform.TEXT,
+    Platform.SENSOR,
+    Platform.TODO,
+]
 
 
-async def async_setup(hass: HomeAssistant, config: dict) -> bool:
-    """Set up configured xiaomi cloud."""
-    hass.data[DOMAIN] = {"devices": set(), "unsub_device_tracker": {}}
+async def async_setup(hass, config):
     return True
 
 
-async def async_setup_entry(hass, config_entry) -> bool:
-    """Set up xiaomi cloud as config entry."""
-    username = config_entry.data.get(CONF_USERNAME)
-    password = config_entry.data.get(CONF_PASSWORD, "")
-    scan_interval = config_entry.options.get(CONF_SCAN_INTERVAL, 60)
-    coordinate_type = config_entry.options.get(
-        CONF_COORDINATE_TYPE, CONF_COORDINATE_TYPE_ORIGINAL
-    )
-
-    _LOGGER.debug("Username: %s", username)
-
+async def async_setup_entry(hass, config_entry: XiaomiConfigEntry) -> bool:
     def update_credentials(service_token, user_id, cookies=None):
-        """Persist refreshed Xiaomi Find Device credentials."""
-        try:
-            data = {
-                **config_entry.data,
-                "serviceToken": service_token,
-                "userId": user_id,
-            }
-            if cookies is not None:
-                data["cookies"] = cookies
-            hass.config_entries.async_update_entry(
-                config_entry,
-                data=data,
-            )
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Failed to persist Xiaomi credentials: %s", err)
+        data = {**config_entry.data, "serviceToken": service_token, "userId": user_id}
+        if cookies is not None:
+            data["cookies"] = cookies
+        hass.config_entries.async_update_entry(config_entry, data=data)
 
-    coordinator = XiaomiCloudDataUpdateCoordinator(
-        hass,
-        username,
-        password,
-        scan_interval,
-        coordinate_type,
-        service_token=config_entry.data.get("serviceToken"),
-        user_id=config_entry.data.get("userId"),
-        credential_update_callback=update_credentials,
-        lost_phone=config_entry.options.get(CONF_LOST_PHONE, ""),
-        lost_notify=config_entry.options.get(CONF_LOST_NOTIFY, True),
-        cookies=config_entry.data.get("cookies"),
-        entry_id=config_entry.entry_id,
+    auth = CredentialManager(
+        Credentials(
+            config_entry.data.get("serviceToken"),
+            config_entry.data.get("userId"),
+            config_entry.data.get("cookies", ""),
+        ),
+        config_entry.data.get(CONF_USERNAME, ""),
+        config_entry.data.get(CONF_PASSWORD, ""),
+        update_credentials,
     )
-    await coordinator.async_refresh()
-
-    shared_coordinator = XiaomiSharedMemberCoordinator(hass, coordinator)
-    await shared_coordinator.async_refresh()
-
-    if (
-        not coordinator.last_update_success
-        and not shared_coordinator.last_update_success
-    ):
-        await coordinator.async_shutdown()
-        await shared_coordinator.async_shutdown()
-        raise ConfigEntryNotReady
-
-    undo_listener = config_entry.add_update_listener(update_listener)
-
-    hass.data[DOMAIN][config_entry.entry_id] = {
-        COORDINATOR: coordinator,
-        SHARED_COORDINATOR: shared_coordinator,
-        UNDO_UPDATE_LISTENER: undo_listener,
-    }
-    await hass.config_entries.async_forward_entry_setups(
-        config_entry,
-        [DEVICE_TRACKER, BUTTON_DOMAIN, TEXT_DOMAIN, SENSOR_DOMAIN, TODO_DOMAIN],
+    client = XiaomiCloudClient(async_get_clientsession(hass), auth)
+    options = RuntimeOptions.from_entry(config_entry)
+    devices = XiaomiCloudDataUpdateCoordinator(
+        hass, client, options, config_entry.entry_id, config_entry=config_entry
     )
-
-    # Only register the services once, regardless of how many entries exist.
-    if not hass.services.has_service(DOMAIN, "noise"):
-
-        async def services(call):
-            """Handle the service call."""
-            imei = call.data.get("imei")
-            service = call.service
-
-            target_coordinator = None
-            for entry_id, entry_data in hass.data[DOMAIN].items():
-                if entry_id in ("devices", "unsub_device_tracker"):
-                    continue
-                coord = entry_data[COORDINATOR]
-                devices = coord.data or {}
-                if imei in devices:
-                    target_coordinator = coord
-                    break
-
-            if target_coordinator is None:
-                _LOGGER.error("No coordinator found for device with IMEI: %s", imei)
-                return
-
-            if service == "noise":
-                await target_coordinator._send_command(
-                    {"service": "noise", "data": {"imei": imei}}
-                )
-            elif service == "find":
-                await target_coordinator._send_command(
-                    {"service": "find", "data": {"imei": imei}}
-                )
-            elif service == "lost":
-                await target_coordinator._send_command(
-                    {
-                        "service": "lost",
-                        "data": {
-                            "imei": imei,
-                            "content": call.data.get("content"),
-                            "phone": call.data.get("phone"),
-                            "onlinenotify": call.data.get("onlinenotify"),
-                        },
-                    }
-                )
-            elif service == "clipboard":
-                await target_coordinator._send_command(
-                    {
-                        "service": "clipboard",
-                        "data": {"text": call.data.get("text")},
-                    }
-                )
-
-        hass.services.async_register(DOMAIN, "noise", services)
-        hass.services.async_register(DOMAIN, "find", services)
-        hass.services.async_register(DOMAIN, "lost", services)
-        hass.services.async_register(DOMAIN, "clipboard", services)
-
+    shared = XiaomiSharedMemberCoordinator(hass, devices, config_entry=config_entry)
+    todos = XiaomiTodoCoordinator(
+        hass, client, config_entry.entry_id, config_entry=config_entry
+    )
+    runtime = XiaomiRuntimeData(client, devices, shared, todos, options)
+    forwarded = False
+    try:
+        await devices.async_refresh()
+        await shared.async_refresh()
+        if not devices.last_update_success and not shared.last_update_success:
+            raise ConfigEntryNotReady("Xiaomi account is unavailable")
+        config_entry.runtime_data = runtime
+        # 账号设备先注册，平台创建子设备时可解析到实际父设备 ID。
+        dr.async_get(hass).async_get_or_create(
+            config_entry_id=config_entry.entry_id,
+            identifiers={(DOMAIN, f"account_{config_entry.entry_id}")},
+            name=auth.username or "Xiaomi Cloud",
+            manufacturer="Xiaomi",
+            model="Xiaomi Cloud",
+        )
+        runtime.cleanups.append(config_entry.add_update_listener(update_listener))
+        config_entry.async_on_unload(runtime.cleanup)
+        forwarded = True
+        await hass.config_entries.async_forward_entry_setups(config_entry, PLATFORMS)
+    except BaseException:
+        if forwarded:
+            await hass.config_entries.async_unload_platforms(config_entry, PLATFORMS)
+        await runtime.async_shutdown()
+        config_entry.runtime_data = None
+        raise
+    async_register_services(hass)
     return True
 
 
-async def async_unload_entry(hass, config_entry):
-    """Unload a config entry."""
-    unload_ok = await hass.config_entries.async_forward_entry_unload(
-        config_entry, DEVICE_TRACKER
-    )
-    unload_ok = (
-        await hass.config_entries.async_forward_entry_unload(
-            config_entry, BUTTON_DOMAIN
-        )
-        and unload_ok
-    )
-    unload_ok = (
-        await hass.config_entries.async_forward_entry_unload(config_entry, TEXT_DOMAIN)
-        and unload_ok
-    )
-    unload_ok = (
-        await hass.config_entries.async_forward_entry_unload(
-            config_entry, SENSOR_DOMAIN
-        )
-        and unload_ok
-    )
-    unload_ok = (
-        await hass.config_entries.async_forward_entry_unload(config_entry, TODO_DOMAIN)
-        and unload_ok
-    )
-
-    if unload_ok:
-        entry_data = hass.data[DOMAIN][config_entry.entry_id]
-        entry_data[UNDO_UPDATE_LISTENER]()
-        await entry_data[SHARED_COORDINATOR].async_shutdown()
-        await entry_data[COORDINATOR].async_shutdown()
-        hass.data[DOMAIN].pop(config_entry.entry_id)
-
-        remaining_entries = [
-            entry_id
-            for entry_id in hass.data[DOMAIN]
-            if entry_id not in ("devices", "unsub_device_tracker")
-        ]
-        if not remaining_entries:
-            hass.services.async_remove(DOMAIN, "noise")
-            hass.services.async_remove(DOMAIN, "find")
-            hass.services.async_remove(DOMAIN, "lost")
-            hass.services.async_remove(DOMAIN, "clipboard")
-
-    return unload_ok
+async def async_unload_entry(hass, config_entry: XiaomiConfigEntry):
+    if not await hass.config_entries.async_unload_platforms(config_entry, PLATFORMS):
+        return False
+    await config_entry.runtime_data.async_shutdown()
+    config_entry.runtime_data = None
+    async_remove_services(hass)
+    return True
 
 
 async def update_listener(hass, config_entry):
-    """Update listener."""
-    await hass.config_entries.async_reload(config_entry.entry_id)
+    runtime = config_entry.runtime_data
+    if runtime is None:
+        return
+    if RuntimeOptions.from_entry(config_entry) != runtime.options:
+        await hass.config_entries.async_reload(config_entry.entry_id)
+        return
+    # 凭据持久化不触发重载，避免正在恢复的请求被自身登录更新取消。
+    credentials = Credentials(
+        config_entry.data.get("serviceToken"),
+        config_entry.data.get("userId"),
+        config_entry.data.get("cookies", ""),
+    )
+    if credentials != runtime.client.auth.credentials:
+        runtime.client.auth.set_credentials(
+            credentials.service_token, credentials.user_id, credentials.cookies
+        )
