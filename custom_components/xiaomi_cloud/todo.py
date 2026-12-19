@@ -62,6 +62,8 @@ class XiaomiCloudTodoListEntity(TodoListEntity, Entity):
         self._unique_id = f"todo_{config_entry.entry_id}"
         self._attr_todo_items = []
         self._raw_records = {}
+        self._todo_available = True
+        self._todo_auth_warned = False
 
     @property
     def unique_id(self):
@@ -81,7 +83,7 @@ class XiaomiCloudTodoListEntity(TodoListEntity, Entity):
     @property
     def available(self):
         """Return True if the coordinator is healthy."""
-        return self.coordinator.last_update_success
+        return self.coordinator.last_update_success and self._todo_available
 
     def _headers(self):
         return {
@@ -91,14 +93,6 @@ class XiaomiCloudTodoListEntity(TodoListEntity, Entity):
             "Accept-Language": "zh-CN",
             "Referer": "https://i.mi.com/note/h5",
         }
-
-    def _cookie_keys(self):
-        """Return the cookie names used in the request header."""
-        return [
-            part.split("=", 1)[0].strip()
-            for part in self.coordinator.cookie_header().split(";")
-            if part.strip()
-        ]
 
     async def _fetch_items(self):
         """Fetch all to-do records from the Xiaomi Cloud."""
@@ -111,17 +105,19 @@ class XiaomiCloudTodoListEntity(TodoListEntity, Entity):
                     params={"ts": int(time.time() * 1000), "limit": 200},
                 )
             if r.status != 200:
-                self.coordinator.login_result = False
-                _LOGGER.warning(
-                    "Xiaomi Cloud todo fetch failed with status %s "
-                    "(userId set: %s, token=%s..., token length: %s, "
-                    "cookie keys: %s)",
-                    r.status,
-                    bool(self.coordinator.userId),
-                    (self.coordinator._Service_Token or "")[:8],
-                    len(self.coordinator._Service_Token or ""),
-                    self._cookie_keys(),
-                )
+                self._todo_available = False
+                if r.status == 401 and not self._todo_auth_warned:
+                    self._todo_auth_warned = True
+                    _LOGGER.warning(
+                        "Xiaomi Cloud todo API returned 401; the to-do entity "
+                        "is unavailable. Update the integration cookies from "
+                        "i.mi.com/note/h5 or disable the to-do entity if you "
+                        "do not need it."
+                    )
+                elif r.status != 401:
+                    _LOGGER.warning(
+                        "Xiaomi Cloud todo fetch failed with status %s", r.status
+                    )
                 return None
             text = await r.text()
             try:
@@ -134,10 +130,12 @@ class XiaomiCloudTodoListEntity(TodoListEntity, Entity):
                 )
                 return None
             if data.get("result") != "ok":
-                self.coordinator.login_result = False
+                self._todo_available = False
                 _LOGGER.warning("Xiaomi Cloud todo fetch failed: %s", data)
                 return None
             records = data.get("data", {}).get("records", [])
+            self._todo_available = True
+            self._todo_auth_warned = False
             _LOGGER.debug("Xiaomi Cloud todo records: %s", len(records))
             return self._parse_records(records)
         except (aiohttp.ClientError, TimeoutError, ValueError, KeyError) as err:
@@ -191,6 +189,11 @@ class XiaomiCloudTodoListEntity(TodoListEntity, Entity):
 
     async def async_added_to_hass(self):
         """Fetch the list once at startup."""
+        if self.registry_entry is not None and self.registry_entry.disabled_by:
+            _LOGGER.debug(
+                "Xiaomi Cloud to-do entity is disabled; skipping initial fetch"
+            )
+            return
         items = await self._fetch_items()
         if items is not None:
             self._attr_todo_items = items
@@ -208,7 +211,6 @@ class XiaomiCloudTodoListEntity(TodoListEntity, Entity):
                 r = await session.post(url, headers=self._headers(), data=data)
             text = await r.text()
             if r.status != 200:
-                self.coordinator.login_result = False
                 _LOGGER.warning(
                     "Xiaomi Cloud note create failed HTTP %s, response headers: %s",
                     r.status,
@@ -218,10 +220,8 @@ class XiaomiCloudTodoListEntity(TodoListEntity, Entity):
             try:
                 result = json.loads(text)
             except ValueError as err:
-                self.coordinator.login_result = False
                 return False, f"invalid JSON: {text[:120]}"
             if result.get("result") != "ok":
-                self.coordinator.login_result = False
                 _LOGGER.warning("Failed to post Xiaomi Cloud note: %s", result)
                 return False, str(result)
             return True, None
@@ -236,11 +236,9 @@ class XiaomiCloudTodoListEntity(TodoListEntity, Entity):
             async with async_timeout.timeout(15):
                 r = await session.post(url, headers=self._headers(), data=data)
             if r.status != 200:
-                self.coordinator.login_result = False
                 return False
             result = await r.json(content_type=None)
             if result.get("result") != "ok":
-                self.coordinator.login_result = False
                 _LOGGER.warning("Failed to update Xiaomi Cloud record: %s", result)
                 return False
             return True
@@ -260,11 +258,9 @@ class XiaomiCloudTodoListEntity(TodoListEntity, Entity):
             async with async_timeout.timeout(15):
                 r = await session.post(url, headers=self._headers(), data=data)
             if r.status != 200:
-                self.coordinator.login_result = False
                 return False
             result = await r.json(content_type=None)
             if result.get("result") != "ok":
-                self.coordinator.login_result = False
                 _LOGGER.warning("Failed to delete Xiaomi Cloud record: %s", result)
                 return False
             return True
@@ -297,7 +293,6 @@ class XiaomiCloudTodoListEntity(TodoListEntity, Entity):
         if not ok:
             # The token may have expired; refresh it once and retry.
             if await self.coordinator._async_refresh_credentials():
-                self.coordinator.login_result = True
                 ok, err = await self._post_note(NOTE_URL, entry)
             if not ok:
                 raise HomeAssistantError(
@@ -360,7 +355,6 @@ class XiaomiCloudTodoListEntity(TodoListEntity, Entity):
         if not await self._post_record(url, data):
             # The token may have expired; refresh it once and retry.
             if await self.coordinator._async_refresh_credentials():
-                self.coordinator.login_result = True
                 ok = await self._post_record(url, data)
             else:
                 ok = False
@@ -382,7 +376,6 @@ class XiaomiCloudTodoListEntity(TodoListEntity, Entity):
             if not await self._post_delete(uid, prev_etag):
                 # The token may have expired; refresh it once and retry.
                 if await self.coordinator._async_refresh_credentials():
-                    self.coordinator.login_result = True
                     ok = await self._post_delete(uid, prev_etag)
                 else:
                     ok = False
