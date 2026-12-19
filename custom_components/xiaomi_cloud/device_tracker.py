@@ -38,7 +38,15 @@ class XiaomiDeviceEntity(TrackerEntity, RestoreEntity, Entity):
         self._hass = hass
         self._unique_id = imei
         self.coordinator = coordinator
-        self._device_name = info.get("model") or "Xiaomi device"
+        if info.get("is_shared"):
+            self._device_name = (
+                info.get("share_member_name")
+                or info.get("model")
+                or "Xiaomi device"
+            )
+        else:
+            self._device_name = info.get("model") or "Xiaomi device"
+        self._device_model = info.get("model") or self._device_name
         self._attr_sw_version = info.get("version") or None
 
     def _device(self):
@@ -65,6 +73,13 @@ class XiaomiDeviceEntity(TrackerEntity, RestoreEntity, Entity):
             "coordinate_type": data.get("coordinate_type"),
             "device_phone": data.get("device_phone"),
             "imei": self._unique_id,
+            "is_shared": data.get("is_shared", False),
+            "shared_member": data.get("share_member_name"),
+            "share_target_user_id": data.get("share_target_user_id"),
+            "share_member_phone": data.get("share_member_phone"),
+            "share_fid": data.get("share_fid"),
+            "share_location": data.get("share_location"),
+            "is_locating": data.get("is_locating"),
         }
 
     @property
@@ -96,7 +111,7 @@ class XiaomiDeviceEntity(TrackerEntity, RestoreEntity, Entity):
             "name": self._device_name,
             "manufacturer": "Xiaomi",
             "sw_version": self._attr_sw_version,
-            "model": self._device_name,
+            "model": self._device_model,
         }
 
     @property

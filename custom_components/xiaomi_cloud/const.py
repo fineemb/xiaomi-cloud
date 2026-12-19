@@ -25,4 +25,5 @@ CONF_COORDINATE_TYPE_GOOGLE = "google"
 CONF_LOST_CONTENT = "lost_content"
 CONF_LOST_PHONE = "lost_phone"
 CONF_LOST_NOTIFY = "lost_notify"
+CONF_IGNORE_DEVICES = "ignore_devices"
 

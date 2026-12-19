@@ -128,6 +128,7 @@
                     "coordinate_type": "坐标体系",
                     "lost_phone": "联系电话",
                     "lost_notify": "定位到丢失设备时短信通知",
+                    "ignore_devices": "忽略的设备/成员（逗号分隔，可填名称、IMEI、share_<targetUserId>）",
                     "cookies": "Cookie（完整字符串，可选，用于更新登录会话）"
                 }
             }

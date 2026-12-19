@@ -24,10 +24,12 @@ from .api import (
     check_find_access,
     check_todo_access,
     config_entry_data,
+    parse_share_member_list,
 )
 from .const import (
     CONF_LOST_NOTIFY,
     CONF_LOST_PHONE,
+    CONF_IGNORE_DEVICES,
     CONF_COORDINATE_TYPE,
     CONF_COORDINATE_TYPE_BAIDU,
     CONF_COORDINATE_TYPE_GOOGLE,
@@ -104,10 +106,25 @@ class XiaomiCloudlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                 return self._show_config_form(user_input)
             service_token, user_id, cookie_header = credentials
 
-            if not await self._get_device_info(session, service_token, user_id):
-                _LOGGER.warning("get_device info Failed")
+            device_list = await self._get_device_info(
+                session, service_token, user_id
+            )
+            share_members = await self._get_share_members(
+                session, cookie_header, service_token, user_id
+            )
+            if share_members is None:
+                share_members = []
+
+            if not device_list and not share_members:
+                _LOGGER.warning("No Xiaomi devices or shared members found")
                 self._errors["base"] = "get_device_failed"
                 return self._show_config_form(user_input)
+
+            _LOGGER.info(
+                "Xiaomi account loaded: %s device(s), %s shared member(s)",
+                len(device_list or []),
+                len(share_members),
+            )
 
             return self.async_create_entry(
                 title=username,
@@ -145,10 +162,18 @@ class XiaomiCloudlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             cookie_header = f"userId={user_id};serviceToken={service_token}"
 
         session = async_create_clientsession(self.hass)
+        device_info = None
+        share_members = []
+        todo_ok = False
         try:
             device_info = await self._get_device_info(
                 session, service_token, user_id
             )
+            share_members = await self._get_share_members(
+                session, cookie_header, service_token, user_id
+            )
+            if share_members is None:
+                share_members = []
             todo_ok = await check_todo_access(
                 session,
                 browser_cookie_header(
@@ -158,15 +183,18 @@ class XiaomiCloudlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         finally:
             session.detach()
 
-        if not device_info:
-            _LOGGER.warning("Manual Xiaomi credentials are invalid")
+        if not device_info and not share_members:
+            _LOGGER.warning(
+                "Manual Xiaomi credentials found no devices or shared members"
+            )
             self._errors["base"] = "manual_cookie_invalid"
             return self._show_manual_form()
 
         if not todo_ok:
-            _LOGGER.warning("Manual cookies cannot access the Xiaomi note API")
-            self._errors["base"] = "manual_cookie_invalid"
-            return self._show_manual_form()
+            _LOGGER.warning(
+                "Manual cookies cannot access the Xiaomi note API; "
+                "continuing without the optional to-do entity"
+            )
 
         return self.async_create_entry(
             title=self._user or user_id,
@@ -194,15 +222,80 @@ class XiaomiCloudlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                 params={"ts": int(time.time() * 1000)},
             )
             if r.status != 200:
-                return False
+                _LOGGER.warning(
+                    "Xiaomi device list failed HTTP %s: %s",
+                    r.status,
+                    (await r.text())[:200],
+                )
+                return None
 
             response = await r.json(content_type=None)
-            if response.get("result") != "ok":
-                return False
-            return response["data"]["deviceList"]
-        except (aiohttp.ClientError, KeyError, ValueError):
+            if not isinstance(response, dict) or (
+                response.get("result") != "ok" and response.get("code") != 0
+            ):
+                _LOGGER.warning(
+                    "Xiaomi device list failed: %s", str(response)[:300]
+                )
+                return None
+
+            device_list = (response.get("data") or {}).get("deviceList")
+            if device_list is None:
+                return []
+            if not isinstance(device_list, list):
+                _LOGGER.warning(
+                    "Xiaomi device list has unexpected format: %s",
+                    str(response)[:300],
+                )
+                return None
+            return device_list
+        except (aiohttp.ClientError, KeyError, TypeError, ValueError):
             _LOGGER.warning(traceback.format_exc())
-            return False
+            return None
+
+    async def _get_share_members(
+        self, session, cookie_header, service_token, user_id
+    ):
+        """Return members that share their location with this account."""
+        url = "https://i.mi.com/find/v2/share/member/status/list"
+        headers = {
+            "Cookie": browser_cookie_header(
+                cookie_header,
+                service_token,
+                user_id,
+                secrets.token_hex(12),
+            ),
+            "Accept-Language": "zh-CN",
+            "Referer": "https://i.mi.com/find",
+        }
+        try:
+            r = await session.get(
+                url,
+                headers=headers,
+                params={"ts": int(time.time() * 1000)},
+            )
+            if r.status != 200:
+                _LOGGER.warning(
+                    "Xiaomi share member list failed HTTP %s: %s",
+                    r.status,
+                    (await r.text())[:200],
+                )
+                return None
+
+            response = await r.json(content_type=None)
+            if not isinstance(response, dict) or (
+                response.get("result") != "ok" and response.get("code") != 0
+            ):
+                _LOGGER.warning(
+                    "Xiaomi share member list failed: %s", str(response)[:300]
+                )
+                return None
+
+            members = parse_share_member_list(response)
+            _LOGGER.info("Xiaomi share members loaded: %s", len(members))
+            return members
+        except (aiohttp.ClientError, KeyError, TypeError, ValueError):
+            _LOGGER.warning(traceback.format_exc())
+            return None
 
     def _show_config_form(self, user_input=None):
         username = str((user_input or {}).get(CONF_USERNAME, "")).strip()
@@ -329,6 +422,12 @@ class XiaomiCloudOptionsFlow(config_entries.OptionsFlow):
                         CONF_LOST_NOTIFY,
                         default=self.config_entry.options.get(CONF_LOST_NOTIFY, True),
                     ): bool,
+                    vol.Optional(
+                        CONF_IGNORE_DEVICES,
+                        default=self.config_entry.options.get(
+                            CONF_IGNORE_DEVICES, ""
+                        ),
+                    ): str,
                     vol.Optional("cookies", default=""): str,
                 }
             ),

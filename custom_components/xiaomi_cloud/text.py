@@ -17,6 +17,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry, async_add_entitie
     lost_content_seed = config_entry.options.get(CONF_LOST_CONTENT, "")
     entities = [XiaomiClipboardText(hass, coordinator, config_entry)]
     for imei, info in (coordinator.data or {}).items():
+        if info.get("is_shared"):
+            continue
         entities.append(
             XiaomiLostMessageText(
                 hass, coordinator, imei, info, initial_value=lost_content_seed

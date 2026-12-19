@@ -128,6 +128,7 @@
                     "coordinate_type": "Coordinate type",
                     "lost_phone": "Contact phone number",
                     "lost_notify": "Notify by SMS when the device is located",
+                    "ignore_devices": "Ignored devices/members (comma-separated names, IMEI, or share_<targetUserId>)",
                     "cookies": "Cookies (full string, optional, to update the login session)"
                 }
             }

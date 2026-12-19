@@ -22,6 +22,9 @@ SENSORS = (
     ("support_sms", "support_sms", "mdi:message-text"),
 )
 
+# Shared members expose the attributes that their status response provides.
+SHARED_SENSOR_KEYS = {"address", "share_location"}
+
 
 async def async_setup_entry(hass: HomeAssistant, config_entry, async_add_entities):
     """Set up Xiaomi device attribute sensors."""
@@ -29,6 +32,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry, async_add_entitie
     entities = []
     for imei, info in (coordinator.data or {}).items():
         for data_key, translation_key, icon in SENSORS:
+            if info.get("is_shared") and data_key not in SHARED_SENSOR_KEYS:
+                continue
             entities.append(
                 XiaomiDeviceSensor(
                     hass,
@@ -61,7 +66,15 @@ class XiaomiDeviceSensor(SensorEntity, Entity):
         self._data_key = data_key
         self._attr_translation_key = translation_key
         self._attr_icon = icon
-        self._device_name = info.get("model") or "Xiaomi device"
+        if info.get("is_shared"):
+            self._device_name = (
+                info.get("share_member_name")
+                or info.get("model")
+                or "Xiaomi device"
+            )
+        else:
+            self._device_name = info.get("model") or "Xiaomi device"
+        self._device_model = info.get("model") or self._device_name
 
     def _device(self):
         return self.coordinator.data.get(self._imei, {}) or {}
@@ -97,7 +110,7 @@ class XiaomiDeviceSensor(SensorEntity, Entity):
             "via_device": (DOMAIN, f"account_{self.coordinator.entry_id}"),
             "name": self._device_name,
             "manufacturer": "Xiaomi",
-            "model": self._device_name,
+            "model": self._device_model,
         }
 
     @property
@@ -120,6 +133,10 @@ class XiaomiDeviceSensor(SensorEntity, Entity):
             "accuracy": data.get("device_accuracy"),
             "coordinate_type": data.get("coordinate_type"),
             "last_update": data.get("device_location_update_time"),
+            "is_shared": data.get("is_shared", False),
+            "shared_member": data.get("share_member_name"),
+            "share_member_phone": data.get("share_member_phone"),
+            "share_fid": data.get("share_fid"),
         }
 
     async def async_added_to_hass(self):

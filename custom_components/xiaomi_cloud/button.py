@@ -17,8 +17,9 @@ async def async_setup_entry(hass: HomeAssistant, config_entry, async_add_entitie
     entities = []
     for imei, info in (coordinator.data or {}).items():
         entities.append(XiaomiLocateButton(hass, coordinator, imei, info))
-        entities.append(XiaomiNoiseButton(hass, coordinator, imei, info))
-        entities.append(XiaomiLostModeButton(hass, coordinator, imei, info))
+        if not info.get("is_shared"):
+            entities.append(XiaomiNoiseButton(hass, coordinator, imei, info))
+            entities.append(XiaomiLostModeButton(hass, coordinator, imei, info))
         _LOGGER.debug("locate button for: %s", imei)
     if entities:
         async_add_entities(entities, True)
@@ -38,7 +39,15 @@ class XiaomiLocateButton(ButtonEntity, Entity):
         self._unique_id = f"{imei}_locate"
         self._imei = imei
         self.coordinator = coordinator
-        self._device_name = info.get("model") or "Xiaomi device"
+        if info.get("is_shared"):
+            self._device_name = (
+                info.get("share_member_name")
+                or info.get("model")
+                or "Xiaomi device"
+            )
+        else:
+            self._device_name = info.get("model") or "Xiaomi device"
+        self._device_model = info.get("model") or self._device_name
 
     @property
     def available(self):
@@ -58,7 +67,7 @@ class XiaomiLocateButton(ButtonEntity, Entity):
             "via_device": (DOMAIN, f"account_{self.coordinator.entry_id}"),
             "name": self._device_name,
             "manufacturer": "Xiaomi",
-            "model": self._device_name,
+            "model": self._device_model,
         }
 
     async def async_press(self):
@@ -82,7 +91,15 @@ class XiaomiLostModeButton(ButtonEntity, Entity):
         self._unique_id = f"{imei}_lost"
         self._imei = imei
         self.coordinator = coordinator
-        self._device_name = info.get("model") or "Xiaomi device"
+        if info.get("is_shared"):
+            self._device_name = (
+                info.get("share_member_name")
+                or info.get("model")
+                or "Xiaomi device"
+            )
+        else:
+            self._device_name = info.get("model") or "Xiaomi device"
+        self._device_model = info.get("model") or self._device_name
 
     @property
     def available(self):
@@ -102,7 +119,7 @@ class XiaomiLostModeButton(ButtonEntity, Entity):
             "via_device": (DOMAIN, f"account_{self.coordinator.entry_id}"),
             "name": self._device_name,
             "manufacturer": "Xiaomi",
-            "model": self._device_name,
+            "model": self._device_model,
         }
 
     async def async_press(self):
@@ -145,7 +162,15 @@ class XiaomiNoiseButton(ButtonEntity, Entity):
         self._unique_id = f"{imei}_noise"
         self._imei = imei
         self.coordinator = coordinator
-        self._device_name = info.get("model") or "Xiaomi device"
+        if info.get("is_shared"):
+            self._device_name = (
+                info.get("share_member_name")
+                or info.get("model")
+                or "Xiaomi device"
+            )
+        else:
+            self._device_name = info.get("model") or "Xiaomi device"
+        self._device_model = info.get("model") or self._device_name
 
     @property
     def available(self):
@@ -165,7 +190,7 @@ class XiaomiNoiseButton(ButtonEntity, Entity):
             "via_device": (DOMAIN, f"account_{self.coordinator.entry_id}"),
             "name": self._device_name,
             "manufacturer": "Xiaomi",
-            "model": self._device_name,
+            "model": self._device_model,
         }
 
     async def async_press(self):

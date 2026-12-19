@@ -20,6 +20,7 @@ from .const import (
     CONF_LOST_PHONE,
     CONF_COORDINATE_TYPE,
     CONF_COORDINATE_TYPE_ORIGINAL,
+    CONF_IGNORE_DEVICES,
     COORDINATOR,
     DOMAIN,
     UNDO_UPDATE_LISTENER,
@@ -43,6 +44,13 @@ async def async_setup_entry(hass, config_entry) -> bool:
     coordinate_type = config_entry.options.get(
         CONF_COORDINATE_TYPE, CONF_COORDINATE_TYPE_ORIGINAL
     )
+    ignore_tokens = {
+        token.strip().lower()
+        for token in str(config_entry.options.get(CONF_IGNORE_DEVICES, ""))
+        .replace("\n", ",")
+        .split(",")
+        if token.strip() and not token.strip().startswith("#")
+    }
 
     _LOGGER.debug("Username: %s", username)
 
@@ -76,6 +84,7 @@ async def async_setup_entry(hass, config_entry) -> bool:
         lost_notify=config_entry.options.get(CONF_LOST_NOTIFY, True),
         cookies=config_entry.data.get("cookies"),
         entry_id=config_entry.entry_id,
+        ignore_tokens=ignore_tokens,
     )
     await coordinator.async_refresh()
 
@@ -107,7 +116,10 @@ async def async_setup_entry(hass, config_entry) -> bool:
                     continue
                 coord = entry_data[COORDINATOR]
                 devices = coord.data or {}
-                if imei in devices:
+                if imei in devices or any(
+                    info.get("share_target_user_id") == imei
+                    for info in devices.values()
+                ):
                     target_coordinator = coord
                     break
 
