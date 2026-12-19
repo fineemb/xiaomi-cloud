@@ -1,12 +1,12 @@
 {
   "domain": "xiaomi_cloud",
   "name": "Xiaomi Cloud",
-  "documentation": "https://github.com/fineemb/xiaomi-cloud",
-  "issue_tracker": "https://github.com/fineemb/xiaomi-cloud/issues",
+  "documentation": "https://github.com/elwinchen1986/xiaomi-cloud",
+  "issue_tracker": "https://github.com/elwinchen1986/xiaomi-cloud/issues",
   "dependencies": [],
   "iot_class": "cloud_polling",
   "version": "1.4.0",
   "config_flow": true,
-  "codeowners": ["@fineemb"],
+  "codeowners": ["@elwinchen1986"],
   "requirements": []
 }

@@ -95,7 +95,20 @@
 
 ## 安装配置
 
-建议使用HACS安装,在配置-集成里面添加和设置。
+### HACS 安装（推荐）
+
+本仓库需要作为 HACS 自定义存储库添加，暂未提交到 HACS 默认商店：
+
+1. 打开 HACS → 集成
+2. 右上角三个点 → 自定义存储库
+3. 添加 `https://github.com/elwinchen1986/xiaomi-cloud`，类别选择「集成」
+4. 搜索「小米云服务」并安装
+5. 重启 Home Assistant
+6. 设置 → 设备与服务 → 添加集成 → 搜索 `Xiaomi Cloud`
+
+### 手动安装
+
+将 `custom_components/xiaomi_cloud` 整个目录复制到 Home Assistant 配置目录的 `custom_components/` 下，重启 Home Assistant 后在「设备与服务」中添加集成。
 
 账号下没有自有手机、只有共享成员时也可以正常添加，集成会创建共享成员设备。
 

@@ -1,7 +1,7 @@
 {
-    "name": "小米云服务",
-    "domains": ["device_tracker", "button", "text", "sensor", "todo"],
-    "render_readme": true,
-    "homeassistant": "2022.8.0",
-    "country": ["CN"]
-  }
+  "name": "小米云服务",
+  "domains": ["xiaomi_cloud"],
+  "render_readme": true,
+  "homeassistant": "2023.2.0",
+  "country": ["CN"]
+}
